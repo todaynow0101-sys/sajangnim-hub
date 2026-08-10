@@ -45,11 +45,23 @@ async function fetchPage(pageNo) {
     throw new Error(`페이지 ${pageNo} 응답이 JSON이 아닙니다: ${text.slice(0, 200)}`);
   }
   const container = json?.response?.body ?? json?.response ?? json;
-  const items = container?.items ?? container?.jsonArray ?? [];
+  const rawItems = container?.items ?? container?.jsonArray ?? [];
+  // items가 배열로 바로 오는 경우 / {item: [...]}로 한 번 더 감싸진 경우 / 결과 1건이라 {item: {...}} 단일 객체로 오는 경우 다 대응
+  let items;
+  if (Array.isArray(rawItems)) {
+    items = rawItems;
+  } else if (Array.isArray(rawItems?.item)) {
+    items = rawItems.item;
+  } else if (rawItems?.item) {
+    items = [rawItems.item];
+  } else {
+    items = [];
+  }
   const totalCount = container?.totalCount ?? 0;
   if (pageNo === 1) {
     console.log("── 응답 최상위 키 ──", Object.keys(json || {}));
     console.log("── container 키 ──", Object.keys(container || {}));
+    console.log("── 실제 파싱된 항목 수 ──", items.length);
   }
   return { items, totalCount };
 }
