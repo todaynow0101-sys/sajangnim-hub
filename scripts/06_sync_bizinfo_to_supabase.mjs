@@ -72,12 +72,14 @@ function mapItem(item) {
     id: item.pblancId,
     title: item.pblancNm,
     org: item.jrsdInsttNm || item.excInsttNm || null,
-    region: "all", // 기업마당 API가 지역을 구조화된 값으로 안 줘서 우선 전체로 저장 (추후 hashtags 파싱으로 개선 가능)
+    region: "all", // 지역은 구조화된 값이 아니라 hashtags 안에 섞여 있어서, 매칭은 프론트에서 hashtags 텍스트로 처리
     apply_start: start,
     apply_end: end,
     amount_text: null, // 지원금액이 구조화된 필드로 안 내려와서 우선 비워둠
     detail_url: item.pblancUrl || null,
     category: item.pldirSportRealmLclasCodeNm || null,
+    hashtags: item.hashtags || null,
+    target_name: item.trgetNm || null,
     fetched_at: new Date().toISOString(),
   };
 }
