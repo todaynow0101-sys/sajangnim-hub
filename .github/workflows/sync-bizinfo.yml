@@ -1,0 +1,21 @@
+name: Sync Bizinfo Programs
+
+on:
+  schedule:
+    - cron: "0 21 * * *" # 매일 UTC 21:00 = 한국시간(KST) 오전 6시
+  workflow_dispatch: # 수동 실행 버튼도 생김 (Actions 탭에서 바로 테스트 가능)
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: 기업마당 공고 동기화
+        env:
+          BIZINFO_SERVICE_KEY: ${{ secrets.BIZINFO_SERVICE_KEY }}
+          PAYLOG_URL: ${{ secrets.PAYLOG_URL }}
+          PAYLOG_SERVICE_KEY: ${{ secrets.PAYLOG_SERVICE_KEY }}
+        run: node scripts/06_sync_bizinfo_to_supabase.mjs
