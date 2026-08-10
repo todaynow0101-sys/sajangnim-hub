@@ -44,9 +44,13 @@ async function fetchPage(pageNo) {
   } catch {
     throw new Error(`페이지 ${pageNo} 응답이 JSON이 아닙니다: ${text.slice(0, 200)}`);
   }
-  const body = json?.response ?? json; // 응답 구조가 response로 감싸져 있을 수도, 아닐 수도 있어 둘 다 대응
-  const items = body?.items ?? body?.jsonArray ?? [];
-  const totalCount = body?.totalCount ?? 0;
+  const container = json?.response?.body ?? json?.response ?? json;
+  const items = container?.items ?? container?.jsonArray ?? [];
+  const totalCount = container?.totalCount ?? 0;
+  if (pageNo === 1) {
+    console.log("── 응답 최상위 키 ──", Object.keys(json || {}));
+    console.log("── container 키 ──", Object.keys(container || {}));
+  }
   return { items, totalCount };
 }
 
