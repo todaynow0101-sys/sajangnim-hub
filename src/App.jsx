@@ -1729,51 +1729,119 @@ const POLICY_STEPS = [
   ]},
 ];
 
-const SAMPLE_PROGRAMS = [
-  { id: 1, title: "소상공인 정책자금 융자사업 4차", org: "중소벤처기업부", region: "all", dday: 12, amount: "최대 7천만원", interest: ["fund"], minYears: 1 },
-  { id: 2, title: "배달료·임대료 등 5대 고정비 부담완화", org: "소상공인시장진흥공단", region: "all", dday: 5, amount: "월 최대 20만원", interest: ["cost"], bizOnly: ["food"], revenueMax: 300_000_000 },
-  { id: 3, title: "온누리상품권 가맹점 마케팅 지원", org: "소진공", region: "all", dday: 21, amount: "홍보물 제작 지원", interest: ["market"], bizOnly: ["food", "retail"] },
-  { id: 4, title: "소상공인 스마트상점 기술보급", org: "중기부", region: "all", dday: 30, amount: "최대 500만원", interest: ["digital"], bizOnly: ["food", "retail"] },
-  { id: 5, title: "희망리턴패키지 재기지원", org: "소진공", region: "all", dday: 8, amount: "최대 2천만원", interest: ["restart"], minYears: 5 },
-  { id: 6, title: "서울 자영업자 경영개선 바우처", org: "서울시", region: "seoul", dday: 3, amount: "최대 100만원", interest: ["cost"], revenueMax: 1_000_000_000 },
-  { id: 7, title: "청년 소상공인 인건비 지원", org: "고용노동부", region: "all", dday: 15, amount: "1인당 월 80만원", interest: ["hire"], ageMax: 39, maxYears: 3 },
-  { id: 8, title: "경기도 소상공인 디지털 전환 바우처", org: "경기도", region: "gyeonggi", dday: 18, amount: "최대 300만원", interest: ["digital"] },
-  { id: 9, title: "폐업 소상공인 채무조정 새출발기금", org: "새출발기금", region: "all", dday: 40, amount: "채무조정 최대 90%", interest: ["restart"], minYears: 3 },
-];
+// 기업마당 API는 연령/업력/매출 같은 구조화된 자격조건을 안 주기 때문에,
+// hashtags·분야·지원대상 텍스트로 관련도를 매기는 방식으로 대체함 (엄격한 자격조건 필터가 아니라 "관련도 순")
+const INTEREST_KEYWORDS = {
+  fund: ["자금", "융자", "보증", "대출"],
+  cost: ["고정비", "임대료", "바우처"],
+  market: ["마케팅", "판로", "수출", "홍보"],
+  digital: ["디지털", "스마트", "전산화", "온라인"],
+  hire: ["고용", "인건비", "채용"],
+  restart: ["재창업", "폐업", "재기"],
+};
+const REGION_KEYWORDS = { seoul: ["서울"], gyeonggi: ["경기", "인천"] };
+const BIZ_KEYWORDS = {
+  food: ["외식", "요식", "식품", "프랜차이즈"],
+  retail: ["소매", "유통", "판매"],
+  service: ["서비스"],
+  etc: [],
+};
 
 function getBand(bands, id) { return bands.find((b) => b.id === id); }
 
-function isEligible(program, answers) {
-  if (program.bizOnly && !program.bizOnly.includes(answers.biz)) return false;
-  if (program.region && program.region !== "all" && program.region !== answers.region) return false;
-  const age = getBand(AGE_BANDS, answers.age);
-  if (age && program.ageMax != null && age.min > program.ageMax) return false;
-  const stage = getBand(STAGE_BANDS, answers.stage);
-  if (stage) {
-    if (program.minYears != null && stage.max < program.minYears) return false;
-    if (program.maxYears != null && stage.min > program.maxYears) return false;
-  }
-  const revenue = getBand(REVENUE_BANDS, answers.revenue);
-  if (revenue && program.revenueMax != null && revenue.min > program.revenueMax) return false;
-  return true;
+function daysUntil(dateStr) {
+  if (!dateStr) return null;
+  const diff = Math.ceil((new Date(dateStr) - new Date()) / (1000 * 60 * 60 * 24));
+  return diff;
 }
 
-function scorePrograms(answers) {
+function matchPrograms(programs, answers) {
   const interests = answers.interest || [];
-  return SAMPLE_PROGRAMS.filter((p) => isEligible(p, answers))
+  const today = new Date().toISOString().slice(0, 10);
+
+  return programs
+    .filter((p) => !p.apply_end || p.apply_end >= today) // 마감 지난 건 제외
     .map((p) => {
+      const text = [p.hashtags, p.category, p.target_name, p.title].filter(Boolean).join(" ");
       let score = 0;
-      if (p.region === answers.region) score += 1;
-      if (p.interest.some((i) => interests.includes(i))) score += 2;
-      return { ...p, score };
+      interests.forEach((i) => {
+        if ((INTEREST_KEYWORDS[i] || []).some((kw) => text.includes(kw))) score += 2;
+      });
+      const regionKw = REGION_KEYWORDS[answers.region];
+      if (regionKw && regionKw.some((kw) => text.includes(kw))) score += 1;
+      const bizKw = BIZ_KEYWORDS[answers.biz];
+      if (bizKw && bizKw.some((kw) => text.includes(kw))) score += 1;
+      return { ...p, score, dday: daysUntil(p.apply_end) };
     })
-    .sort((a, b) => b.score - a.score || a.dday - b.dday);
+    .sort((a, b) => b.score - a.score || (a.dday ?? 9999) - (b.dday ?? 9999))
+    .slice(0, 30);
+}
+
+function usePolicyData() {
+  const [programs, setPrograms] = useState([]);
+  const [profile, setProfile] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  React.useEffect(() => {
+    (async () => {
+      setLoading(true);
+      const [{ data: progData, error: progErr }, { data: profData }] = await Promise.all([
+        supabase.from("policy_programs").select("*").order("apply_end", { ascending: true }),
+        supabase.from("policy_user_profile").select("*").maybeSingle(),
+      ]);
+      if (progErr) setError(progErr.message);
+      setPrograms(progData || []);
+      setProfile(profData || null);
+      setLoading(false);
+    })();
+  }, []);
+
+  const saveProfile = async (answers) => {
+    const { data: userData } = await supabase.auth.getUser();
+    if (!userData?.user) return;
+    await supabase.from("policy_user_profile").upsert({
+      user_id: userData.user.id,
+      biz_type: answers.biz,
+      biz_form: answers.form,
+      age_band: answers.age,
+      stage_band: answers.stage,
+      revenue_band: answers.revenue,
+      region: answers.region,
+      interests: answers.interest || [],
+      updated_at: new Date().toISOString(),
+    });
+  };
+
+  return { programs, profile, loading, error, saveProfile };
 }
 
 function PolicyDetail({ goBack }) {
+  const { programs, profile, loading, error, saveProfile } = usePolicyData();
   const [step, setStep] = useState(0);
   const [answers, setAnswers] = useState({ interest: [] });
   const [done, setDone] = useState(false);
+  const [initialized, setInitialized] = useState(false);
+
+  // 저장된 조건이 있으면 처음부터 다시 안 묻고 바로 결과로
+  React.useEffect(() => {
+    if (initialized) return;
+    if (!loading) {
+      if (profile && profile.biz_type) {
+        setAnswers({
+          biz: profile.biz_type,
+          form: profile.biz_form,
+          age: profile.age_band,
+          stage: profile.stage_band,
+          revenue: profile.revenue_band,
+          region: profile.region,
+          interest: profile.interests || [],
+        });
+        setDone(true);
+      }
+      setInitialized(true);
+    }
+  }, [loading, profile, initialized]);
 
   const current = POLICY_STEPS[step];
   const progress = done ? 100 : Math.round((step / POLICY_STEPS.length) * 100);
@@ -1797,18 +1865,30 @@ function PolicyDetail({ goBack }) {
       setAnswers({ ...answers, [current.key]: optId });
     }
   };
-  const goNext = () => {
-    if (step === POLICY_STEPS.length - 1) setDone(true);
-    else setStep(step + 1);
+  const goNext = async () => {
+    if (step === POLICY_STEPS.length - 1) {
+      setDone(true);
+      await saveProfile(answers);
+    } else {
+      setStep(step + 1);
+    }
   };
   const handleBack = () => {
-    if (done) { setDone(false); return; }
+    if (done) { setDone(false); setStep(0); return; }
     if (step > 0) { setStep(step - 1); return; }
     goBack();
   };
 
-  const results = useMemo(() => (done ? scorePrograms(answers) : []), [done, answers]);
-  const excludedCount = done ? SAMPLE_PROGRAMS.length - results.length : 0;
+  const results = useMemo(() => (done ? matchPrograms(programs, answers) : []), [done, programs, answers]);
+
+  if (loading) {
+    return (
+      <div style={{ padding: "0 16px 24px" }}>
+        <TopBar title="지원사업" onBack={goBack} />
+        <EmptyState text="불러오는 중..." />
+      </div>
+    );
+  }
 
   return (
     <div style={{ padding: "0 16px 24px" }}>
@@ -1823,6 +1903,8 @@ function PolicyDetail({ goBack }) {
           <div style={{ width: `${progress}%`, height: "100%", background: "#0A6E5D", borderRadius: 999, transition: "width 0.35s ease" }} />
         </div>
       </div>
+
+      {error && <div style={{ fontSize: 12.5, color: "#FF6A45", fontWeight: 600, marginBottom: 12 }}>{error}</div>}
 
       {!done ? (
         <div key={step} style={{ animation: "fadeSlide 0.28s ease", marginTop: 16 }}>
@@ -1872,31 +1954,42 @@ function PolicyDetail({ goBack }) {
         </div>
       ) : (
         <div style={{ animation: "fadeSlide 0.28s ease", marginTop: 16 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
-            <Sparkles size={16} color="#0A6E5D" />
-            <span style={{ fontSize: 13, fontWeight: 700, color: "#0A6E5D" }}>맞춤 결과 {results.length}건</span>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Sparkles size={16} color="#0A6E5D" />
+              <span style={{ fontSize: 13, fontWeight: 700, color: "#0A6E5D" }}>관련도 순 {results.length}건</span>
+            </div>
+            <button onClick={() => { setDone(false); setStep(0); }} style={{ background: "none", border: "none", color: "#0A6E5D", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+              필터 재설정
+            </button>
           </div>
           <h1 style={{ fontSize: 21, fontWeight: 800, margin: "0 0 8px" }}>지금 신청할 수 있는 지원사업</h1>
-          {excludedCount > 0 && (
-            <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12.5, color: "#64708A", marginBottom: 16 }}>
-              <Info size={13} />
-              연령·업력·매출 조건에 안 맞는 {excludedCount}건은 제외했어요
-            </div>
-          )}
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: excludedCount > 0 ? 0 : 20 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, color: "#A6AEC1", marginBottom: 16, lineHeight: 1.5 }}>
+            <Info size={13} style={{ flexShrink: 0 }} />
+            정확한 자격조건(연령·업력·매출)까지는 공공데이터로 판별이 안 돼서, 키워드 관련도로 정렬한 결과예요. 신청 전 공고 원문에서 자격조건 꼭 확인해주세요.
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {results.map((p) => (
-              <div key={p.id} style={{ background: "#fff", borderRadius: 14, padding: "16px", boxShadow: "0 1px 2px rgba(16,24,43,0.05)" }}>
+              <a
+                key={p.id}
+                href={p.detail_url || "#"}
+                target="_blank"
+                rel="noreferrer"
+                style={{ textDecoration: "none", color: "inherit", background: "#fff", borderRadius: 14, padding: "16px", boxShadow: "0 1px 2px rgba(16,24,43,0.05)", display: "block" }}
+              >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#64708A" }}>
-                    <Building2 size={13} />{p.org}
+                    <Building2 size={13} />{p.org || "기관 미상"}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12, fontWeight: 700, color: p.dday <= 7 ? "#FF6A45" : "#64708A", flexShrink: 0 }}>
-                    <Clock size={12} />D-{p.dday}
-                  </div>
+                  {p.dday != null && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12, fontWeight: 700, color: p.dday <= 7 ? "#FF6A45" : "#64708A", flexShrink: 0 }}>
+                      <Clock size={12} />D-{p.dday}
+                    </div>
+                  )}
                 </div>
                 <div style={{ fontSize: 16, fontWeight: 700, margin: "8px 0 4px", lineHeight: 1.4 }}>{p.title}</div>
-                <div style={{ fontSize: 13, color: "#0A6E5D", fontWeight: 600 }}>{p.amount}</div>
-              </div>
+                {p.category && <div style={{ fontSize: 12.5, color: "#0A6E5D", fontWeight: 600 }}>{p.category}</div>}
+              </a>
             ))}
             {results.length === 0 && (
               <div style={{ textAlign: "center", padding: "40px 0", color: "#64708A", fontSize: 14 }}>조건에 맞는 지원사업을 찾지 못했어요.</div>
