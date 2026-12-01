@@ -1252,7 +1252,7 @@ function EmployeeForm({ form, setForm, onCancel, onSave, onDelete, saving, isNew
       ) : (
         <input placeholder="월급(원)" type="number" value={form.monthly_salary} onChange={(e) => setForm({ ...form, monthly_salary: e.target.value })} style={inputStyle} />
       )}
-      <ToggleRow label="주휴수당 포함 대상" desc="주 15시간 이상 근무 시 해당" checked={form.juhyu_included} onChange={(v) => setForm({ ...form, juhyu_included: v })} />
+      <ToggleRow label="주휴수당 포함 대상" desc="고정 근무 주 15시간 이상 시 해당" checked={form.juhyu_included} onChange={(v) => setForm({ ...form, juhyu_included: v })} />
       <ToggleRow label="3.3% 원천징수 적용" desc="소득세 3% + 지방소득세 0.3%" checked={form.tax33} onChange={(v) => setForm({ ...form, tax33: v })} />
       <ToggleRow label="국민연금 공제" checked={form.ins_pension} onChange={(v) => setForm({ ...form, ins_pension: v })} />
       <ToggleRow label="건강보험 공제" checked={form.ins_health} onChange={(v) => setForm({ ...form, ins_health: v })} />
@@ -1272,13 +1272,24 @@ function daysInMonth(year, month) {
   return new Date(year, month, 0).getDate();
 }
 
+// schedules.hours = 그날 총 근무시간(고정+추가), schedules.extra_hours = 그중 추가 근무시간
+function splitHours(r) {
+  const total = Number(r.hours) || 0;
+  const extra = Math.min(Number(r.extra_hours) || 0, total);
+  return { total, extra, fixed: roundHours(total - extra) };
+}
+
+function roundHours(n) {
+  return Math.round(n * 100) / 100;
+}
+
 function ScheduleTab({ paylog }) {
   const { employees, loading: empLoading } = paylog;
   const now = new Date();
   const [year, setYear] = useState(now.getFullYear());
   const [month, setMonth] = useState(now.getMonth() + 1);
   const [employeeId, setEmployeeId] = useState(null);
-  const [rows, setRows] = useState({}); // day -> { id?, hours }
+  const [rows, setRows] = useState({}); // day -> { id?, fixed, extra }
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
@@ -1294,7 +1305,10 @@ function ScheduleTab({ paylog }) {
     const { data, error: err } = await supabase.from("schedules").select("*").eq("employee_id", employeeId).eq("year", year).eq("month", month);
     if (err) setSaveError(err.message);
     const map = {};
-    (data || []).forEach((r) => { map[r.day_of_month] = { id: r.id, hours: String(r.hours) }; });
+    (data || []).forEach((r) => {
+      const { fixed, extra } = splitHours(r);
+      map[r.day_of_month] = { id: r.id, fixed: fixed ? String(fixed) : "", extra: extra ? String(extra) : "" };
+    });
     setRows(map);
     setLoading(false);
   };
@@ -1304,7 +1318,7 @@ function ScheduleTab({ paylog }) {
     // eslint-disable-next-line
   }, [employeeId, year, month]);
 
-  const updateHour = (day, hours) => setRows((prev) => ({ ...prev, [day]: { ...prev[day], hours } }));
+  const updateHour = (day, field, value) => setRows((prev) => ({ ...prev, [day]: { ...prev[day], [field]: value } }));
 
   const saveAll = async () => {
     if (!employeeId) return;
@@ -1321,12 +1335,13 @@ function ScheduleTab({ paylog }) {
     await Promise.all(
       days.map(async (day) => {
         const row = rows[day];
-        const hoursVal = Number(row.hours) || 0;
+        const extraVal = Number(row.extra) || 0;
+        const hoursVal = roundHours((Number(row.fixed) || 0) + extraVal);
         let res;
         if (row.id) {
-          res = await supabase.from("schedules").update({ hours: hoursVal }).eq("id", row.id);
+          res = await supabase.from("schedules").update({ hours: hoursVal, extra_hours: extraVal }).eq("id", row.id);
         } else if (hoursVal > 0) {
-          res = await supabase.from("schedules").insert({ employee_id: employeeId, year, month, day_of_month: Number(day), hours: hoursVal });
+          res = await supabase.from("schedules").insert({ employee_id: employeeId, year, month, day_of_month: Number(day), hours: hoursVal, extra_hours: extraVal });
         }
         if (res?.error) errors.push(res.error.message);
       })
@@ -1344,9 +1359,11 @@ function ScheduleTab({ paylog }) {
   const buildWeekdayHours = (data, refYear, refMonth) => {
     const byWeekday = {};
     data.forEach((r) => {
+      const { fixed, extra } = splitHours(r);
+      if (fixed === 0 && extra > 0) return; // 추가 근무만 한 날은 패턴에서 제외
       const dow = new Date(refYear, refMonth - 1, r.day_of_month).getDay();
       byWeekday[dow] = byWeekday[dow] || {};
-      const key = String(r.hours);
+      const key = String(fixed);
       byWeekday[dow][key] = (byWeekday[dow][key] || 0) + 1;
     });
     const weekdayHours = {};
@@ -1377,24 +1394,26 @@ function ScheduleTab({ paylog }) {
 
     for (const emp of employees) {
       const { data: prevData, error: prevErr } = await supabase
-        .from("schedules").select("day_of_month, hours")
+        .from("schedules").select("day_of_month, hours, extra_hours")
         .eq("employee_id", emp.id).eq("year", prevYear).eq("month", prevMonth);
       if (prevErr || !prevData || prevData.length === 0) continue;
 
       const weekdayHours = buildWeekdayHours(prevData, prevYear, prevMonth);
 
       const { data: curData } = await supabase
-        .from("schedules").select("id, day_of_month")
+        .from("schedules").select("id, day_of_month, extra_hours")
         .eq("employee_id", emp.id).eq("year", year).eq("month", month);
       const existingByDay = {};
-      (curData || []).forEach((r) => { existingByDay[r.day_of_month] = r.id; });
+      (curData || []).forEach((r) => { existingByDay[r.day_of_month] = r; });
 
       for (let day = 1; day <= total; day++) {
         const dow = new Date(year, month - 1, day).getDay();
         if (weekdayHours[dow] == null || Number(weekdayHours[dow]) <= 0) continue;
         const hoursVal = Number(weekdayHours[dow]);
         if (existingByDay[day]) {
-          await supabase.from("schedules").update({ hours: hoursVal }).eq("id", existingByDay[day]);
+          // 이번 달에 이미 입력한 추가 근무는 유지
+          const { id, extra_hours } = existingByDay[day];
+          await supabase.from("schedules").update({ hours: roundHours(hoursVal + (Number(extra_hours) || 0)) }).eq("id", id);
         } else {
           await supabase.from("schedules").insert({ employee_id: emp.id, year, month, day_of_month: day, hours: hoursVal });
         }
@@ -1415,7 +1434,8 @@ function ScheduleTab({ paylog }) {
 
   const total = daysInMonth(year, month);
   const firstWeekday = new Date(year, month - 1, 1).getDay(); // 0=일 ~ 6=토
-  const totalHours = Object.values(rows).reduce((sum, r) => sum + (Number(r.hours) || 0), 0);
+  const fixedHours = roundHours(Object.values(rows).reduce((sum, r) => sum + (Number(r.fixed) || 0), 0));
+  const extraHours = roundHours(Object.values(rows).reduce((sum, r) => sum + (Number(r.extra) || 0), 0));
   const selectOnFocus = (e) => e.target.select();
 
   return (
@@ -1431,7 +1451,7 @@ function ScheduleTab({ paylog }) {
       </div>
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-        <span style={{ fontSize: 12.5, color: "#64708A" }}>이번 달 합계 {totalHours}시간</span>
+        <span style={{ fontSize: 12.5, color: "#64708A" }}>합계 {roundHours(fixedHours + extraHours)}시간 (고정 {fixedHours} · 추가 {extraHours})</span>
         <button
           onClick={() => { if (window.confirm("전체 직원의 지난달 요일별 근무 패턴을 이번 달에 복사할까요? 바로 저장돼요.")) copyLastMonthAllEmployees(); }}
           disabled={copying}
@@ -1442,6 +1462,11 @@ function ScheduleTab({ paylog }) {
       </div>
 
       {saveError && <div style={{ fontSize: 12.5, color: "#FF6A45", fontWeight: 600, marginBottom: 10 }}>{saveError}</div>}
+
+      <div style={{ display: "flex", gap: 12, fontSize: 11.5, color: "#64708A", marginBottom: 8 }}>
+        <span>윗칸: 고정 근무</span>
+        <span style={{ color: "#D97706", fontWeight: 700 }}>아랫칸: 추가 근무 (주휴 제외)</span>
+      </div>
 
       {loading ? (
         <EmptyState text="불러오는 중..." />
@@ -1463,17 +1488,25 @@ function ScheduleTab({ paylog }) {
               return (
                 <div key={day} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 2 }}>
                   <span style={{ fontSize: 10.5, fontWeight: 700, color: dow === 0 ? "#FF6A45" : dow === 6 ? "#3B5BDB" : "#64708A" }}>{day}</span>
-                  <input
-                    type="number"
-                    value={rows[day]?.hours || ""}
-                    placeholder="-"
-                    onChange={(e) => updateHour(day, e.target.value)}
-                    style={{
-                      width: "100%", boxSizing: "border-box", padding: "6px 2px", borderRadius: 8,
-                      border: "1.5px solid #E3E9F3", fontSize: 12, fontWeight: 700, textAlign: "center",
-                      background: rows[day]?.hours ? "#E4F3EF" : "#fff",
-                    }}
-                  />
+                  {[
+                    { field: "fixed", label: "고정", activeBg: "#E4F3EF", placeholder: "-" },
+                    { field: "extra", label: "추가", activeBg: "#FFF3E0", placeholder: "+" },
+                  ].map((f) => (
+                    <input
+                      key={f.field}
+                      type="number"
+                      inputMode="decimal"
+                      aria-label={`${day}일 ${f.label} 근무시간`}
+                      value={rows[day]?.[f.field] || ""}
+                      placeholder={f.placeholder}
+                      onChange={(e) => updateHour(day, f.field, e.target.value)}
+                      style={{
+                        width: "100%", boxSizing: "border-box", padding: "6px 2px", borderRadius: 8,
+                        border: "1.5px solid #E3E9F3", fontSize: 12, fontWeight: 700, textAlign: "center",
+                        background: rows[day]?.[f.field] ? f.activeBg : "#fff",
+                      }}
+                    />
+                  ))}
                 </div>
               );
             })}
@@ -1499,7 +1532,8 @@ function weekKeyOf(year, month, day) {
   return d.toDateString();
 }
 
-// 주휴수당 = Σ (해당 주 근무시간이 15시간 이상일 때, min(주 근무시간,40)/40 × 8 × 시급)
+// 주휴수당 = Σ (해당 주 고정 근무시간이 15시간 이상일 때, min(주 고정 근무시간,40)/40 × 8 × 시급)
+// 추가 근무(extra_hours)는 기본급에는 포함하고 주휴수당 계산에서는 제외
 // 월 경계에 걸친 주는 해당 월에 입력된 날짜만으로 계산되어 다소 오차가 있을 수 있음
 
 function computePay(emp, hours, juhyuAmount = 0) {
@@ -1522,6 +1556,8 @@ function PayrollTab({ paylog }) {
   const [month, setMonth] = useState(now.getMonth() + 1);
   const [hoursByEmployee, setHoursByEmployee] = useState({});
   const [juhyuByEmployee, setJuhyuByEmployee] = useState({});
+  const [extraByEmployee, setExtraByEmployee] = useState({});
+  const [loadError, setLoadError] = useState("");
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState("");
@@ -1532,15 +1568,20 @@ function PayrollTab({ paylog }) {
       if (employees.length === 0) return;
       setLoading(true);
       const ids = employees.map((e) => e.id);
-      const { data } = await supabase.from("schedules").select("employee_id, day_of_month, hours").eq("year", year).eq("month", month).in("employee_id", ids);
+      setLoadError("");
+      const { data, error: err } = await supabase.from("schedules").select("employee_id, day_of_month, hours, extra_hours").eq("year", year).eq("month", month).in("employee_id", ids);
+      if (err) { setLoadError(err.message); setLoading(false); return; }
 
       const totalMap = {};
-      const weekMap = {}; // employee_id -> { weekKey: hours }
+      const extraMap = {};
+      const weekMap = {}; // employee_id -> { weekKey: 고정 근무시간 }
       (data || []).forEach((r) => {
-        totalMap[r.employee_id] = (totalMap[r.employee_id] || 0) + Number(r.hours);
+        const { total, extra, fixed } = splitHours(r);
+        totalMap[r.employee_id] = (totalMap[r.employee_id] || 0) + total;
+        extraMap[r.employee_id] = (extraMap[r.employee_id] || 0) + extra;
         const wk = weekKeyOf(year, month, r.day_of_month);
         weekMap[r.employee_id] = weekMap[r.employee_id] || {};
-        weekMap[r.employee_id][wk] = (weekMap[r.employee_id][wk] || 0) + Number(r.hours);
+        weekMap[r.employee_id][wk] = (weekMap[r.employee_id][wk] || 0) + fixed;
       });
 
       const juhyuMap = {};
@@ -1556,6 +1597,7 @@ function PayrollTab({ paylog }) {
       });
 
       setHoursByEmployee(totalMap);
+      setExtraByEmployee(extraMap);
       setJuhyuByEmployee(juhyuMap);
       setLoading(false);
     };
@@ -1564,11 +1606,13 @@ function PayrollTab({ paylog }) {
 
   if (empLoading || loading) return <EmptyState text="불러오는 중..." />;
   if (employees.length === 0) return <EmptyState text="먼저 직원을 등록해주세요" />;
+  if (loadError) return <EmptyState text={`불러오기 실패: ${loadError}`} />;
 
   const rows = employees.map((emp) => {
-    const hours = hoursByEmployee[emp.id] || 0;
+    const hours = roundHours(hoursByEmployee[emp.id] || 0);
+    const extraHours = roundHours(extraByEmployee[emp.id] || 0);
     const pay = computePay(emp, hours, juhyuByEmployee[emp.id] || 0);
-    return { emp, hours, ...pay };
+    return { emp, hours, extraHours, ...pay };
   });
   const totalNet = rows.reduce((sum, r) => sum + r.net, 0);
   const totalGross = rows.reduce((sum, r) => sum + r.gross, 0);
@@ -1634,11 +1678,11 @@ function PayrollTab({ paylog }) {
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {rows.map(({ emp, hours, base, juhyu, gross, deduction, net, deductRate }) => (
+          {rows.map(({ emp, hours, extraHours, base, juhyu, gross, deduction, net, deductRate }) => (
             <div key={emp.id} style={{ background: "#fff", borderRadius: 14, padding: "14px 16px", boxShadow: "0 1px 2px rgba(16,24,43,0.05)" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                 <span style={{ fontSize: 14, fontWeight: 700 }}>{emp.name}</span>
-                <span style={{ fontSize: 12, color: "#64708A" }}>{emp.pay_type === "hourly" ? `${hours}시간` : "월급제"}</span>
+                <span style={{ fontSize: 12, color: "#64708A" }}>{emp.pay_type === "hourly" ? `${hours}시간${extraHours > 0 ? ` (추가 ${extraHours})` : ""}` : "월급제"}</span>
               </div>
               <div style={{ fontSize: 12.5, color: "#64708A" }}>
                 기본급 {base.toLocaleString()}원{juhyu > 0 ? ` · 주휴수당 ${Math.round(juhyu).toLocaleString()}원` : ""}
@@ -1652,7 +1696,7 @@ function PayrollTab({ paylog }) {
 
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 14, fontSize: 11.5, color: "#A6AEC1", lineHeight: 1.5 }}>
         <Info size={13} style={{ flexShrink: 0 }} />
-        주휴수당은 일요일~토요일 기준 주 15시간 이상 근무 시 자동 계산돼요 (월 경계에 걸친 주는 오차가 있을 수 있어요). 4대보험 공제율은 일반적인 추정치라 실제 신고 전 꼭 확인해주세요.
+        주휴수당은 일요일~토요일 기준, 고정 근무가 주 15시간 이상일 때 자동 계산돼요. 추가 근무는 제외돼요 (월 경계에 걸친 주는 오차가 있을 수 있어요). 4대보험 공제율은 일반적인 추정치라 실제 신고 전 꼭 확인해주세요.
       </div>
     </div>
   );
